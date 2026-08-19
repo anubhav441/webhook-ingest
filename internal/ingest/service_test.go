@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/convin/webhook-ingest/internal/testutil"
@@ -80,5 +81,107 @@ func TestDuplicateDeliveryIsIgnored(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("stored %d copies of %s, want 1", n, eventID)
+	}
+}
+
+func TestConcurrentDuplicateDeliveryIsProcessedOnce(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	body := eventJSON(eventID, callID, accountID)
+
+	const deliveries = 50
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, deliveries)
+
+	client := &http.Client{}
+
+	for i := 0; i < deliveries; i++ {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			resp, err := client.Post(
+				srv.URL+"/webhooks/calls",
+				"application/json",
+				strings.NewReader(body),
+			)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode != http.StatusOK {
+				errCh <- fmt.Errorf(
+					"got status %d, want 200",
+					resp.StatusCode,
+				)
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// The same event was delivered 50 times concurrently.
+	// It must still be stored only once.
+	var eventCount int
+
+	err := st.Pool().QueryRow(
+		ctx,
+		`SELECT count(*)
+		 FROM events
+		 WHERE event_id = $1`,
+		eventID,
+	).Scan(&eventCount)
+
+	if err != nil {
+		t.Fatalf("count events: %v", err)
+	}
+
+	if eventCount != 1 {
+		t.Fatalf(
+			"stored %d copies of event %s, want 1",
+			eventCount,
+			eventID,
+		)
+	}
+
+	// Account statistics must also be updated only once.
+	var callCount int64
+	var totalDuration int64
+
+	err = st.Pool().QueryRow(
+		ctx,
+		`SELECT call_count, total_duration_sec
+		 FROM account_stats
+		 WHERE account_id = $1`,
+		accountID,
+	).Scan(&callCount, &totalDuration)
+
+	if err != nil {
+		t.Fatalf("read account stats: %v", err)
+	}
+
+	if callCount != 1 {
+		t.Fatalf(
+			"call_count = %d, want 1",
+			callCount,
+		)
+	}
+
+	if totalDuration != 143 {
+		t.Fatalf(
+			"total_duration_sec = %d, want 143",
+			totalDuration,
+		)
 	}
 }

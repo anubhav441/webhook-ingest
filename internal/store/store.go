@@ -81,6 +81,21 @@ func (s *Store) InsertEvent(ctx context.Context, e Event) error {
 	return err
 }
 
+// InsertEventIfNew stores the event only if its event_id has not been seen before.
+// It returns true when a new event was inserted and false for a duplicate.
+func (s *Store) InsertEventIfNew(ctx context.Context, e Event) (bool, error) {
+	tag, err := s.pool.Exec(ctx,
+		`INSERT INTO events (event_id, call_id, account_id, payload)
+		 VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (event_id) DO NOTHING`,
+		e.EventID, e.CallID, e.AccountID, e.Payload)
+	if err != nil {
+		return false, err
+	}
+
+	return tag.RowsAffected() == 1, nil
+}
+
 // UpsertCall creates or refreshes the call record for this event.
 func (s *Store) UpsertCall(ctx context.Context, e Event) error {
 	_, err := s.pool.Exec(ctx,
