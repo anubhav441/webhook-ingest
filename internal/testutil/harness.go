@@ -59,7 +59,7 @@ func NewStore(t *testing.T) *store.Store {
 
 // NewServer starts an in-process HTTP server backed by the configured
 // Postgres and Redis, and returns it alongside the store for assertions.
-func NewServer(t *testing.T) (*httptest.Server, *store.Store) {
+func NewServer(t *testing.T) (*httptest.Server, *store.Store, *ingest.Service) {
 	t.Helper()
 	cfg := config.Load()
 
@@ -76,5 +76,5 @@ func NewServer(t *testing.T) (*httptest.Server, *store.Store) {
 
 	srv := httptest.NewServer(httpapi.NewRouter(svc, log))
 	t.Cleanup(srv.Close)
-	return srv, s
+	return srv, s, svc
 }

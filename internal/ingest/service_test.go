@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/convin/webhook-ingest/internal/testutil"
 )
@@ -35,7 +36,7 @@ func post(t *testing.T, url, body string) *http.Response {
 }
 
 func TestWebhookStoresEventAndCall(t *testing.T) {
-	srv, st := testutil.NewServer(t)
+	srv, st, _ := testutil.NewServer(t)
 	eventID, callID, accountID := testutil.IDs(t, st)
 	ctx := context.Background()
 
@@ -63,7 +64,7 @@ func TestWebhookStoresEventAndCall(t *testing.T) {
 }
 
 func TestDuplicateDeliveryIsIgnored(t *testing.T) {
-	srv, st := testutil.NewServer(t)
+	srv, st, _ := testutil.NewServer(t)
 	eventID, callID, accountID := testutil.IDs(t, st)
 	ctx := context.Background()
 
@@ -85,7 +86,7 @@ func TestDuplicateDeliveryIsIgnored(t *testing.T) {
 }
 
 func TestConcurrentDuplicateDeliveryIsProcessedOnce(t *testing.T) {
-	srv, st := testutil.NewServer(t)
+	srv, st, _ := testutil.NewServer(t)
 	eventID, callID, accountID := testutil.IDs(t, st)
 	ctx := context.Background()
 
@@ -183,5 +184,79 @@ func TestConcurrentDuplicateDeliveryIsProcessedOnce(t *testing.T) {
 			"total_duration_sec = %d, want 143",
 			totalDuration,
 		)
+	}
+}
+
+func TestRecordingIsProcessedAfterWebhook(t *testing.T) {
+	srv, st, _ := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	body := eventJSON(eventID, callID, accountID)
+
+	if resp := post(t, srv.URL+"/webhooks/calls", body); resp.StatusCode != http.StatusOK {
+		t.Fatalf("got %d, want 200", resp.StatusCode)
+	}
+
+	// Give the asynchronous recording worker enough time to finish.
+	time.Sleep(100 * time.Millisecond)
+
+	var processed bool
+	err := st.Pool().QueryRow(
+		ctx,
+		`SELECT recording_processed
+		 FROM calls
+		 WHERE call_id = $1`,
+		callID,
+	).Scan(&processed)
+
+	if err != nil {
+		t.Fatalf("read recording_processed: %v", err)
+	}
+
+	if !processed {
+		t.Fatal("recording was not marked as processed")
+	}
+}
+
+func TestRecoverPendingRecordings(t *testing.T) {
+	_, st, svc := testutil.NewServer(t)
+	_, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	_, err := st.Pool().Exec(
+		ctx,
+		`INSERT INTO calls
+			(call_id, account_id, status, duration_sec, recording_url, recording_processed)
+		 VALUES ($1, $2, $3, $4, $5, FALSE)`,
+		callID,
+		accountID,
+		"completed",
+		143,
+		"https://recordings.example.com/recovery.wav",
+	)
+	if err != nil {
+		t.Fatalf("insert pending call: %v", err)
+	}
+
+	if err := svc.RecoverPendingRecordings(ctx); err != nil {
+		t.Fatalf("RecoverPendingRecordings: %v", err)
+	}
+
+	var processed bool
+	err = st.Pool().QueryRow(
+		ctx,
+		`SELECT recording_processed
+		 FROM calls
+		 WHERE call_id = $1`,
+		callID,
+	).Scan(&processed)
+
+	if err != nil {
+		t.Fatalf("read recording_processed: %v", err)
+	}
+
+	if !processed {
+		t.Fatal("pending recording was not recovered")
 	}
 }
