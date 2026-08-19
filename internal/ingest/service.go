@@ -34,6 +34,26 @@ func (s *Service) Stats(accountID string) stats.AccountStats {
 	return s.cache.Get(accountID)
 }
 
+// RecoverPendingRecordings processes recordings that were left unfinished
+// by a previous process.
+func (s *Service) RecoverPendingRecordings(ctx context.Context) error {
+	recordings, err := s.store.PendingRecordings(ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, rec := range recordings {
+		if err := s.processRecording(ctx, rec); err != nil {
+			s.log.Error("recording recovery failed",
+				"call_id", rec.CallID,
+				"error", err,
+			)
+		}
+	}
+
+	return nil
+}
+
 // Ingest stores a delivery and kicks off processing. Processing runs
 // asynchronously so the provider gets a fast acknowledgement.
 func (s *Service) Ingest(ctx context.Context, evt Event) error {
@@ -76,8 +96,11 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 	// Recordings are slow to fetch, so that part does not block the provider.
 	if rec.RecordingURL != "" {
 		go func() {
-			if err := s.processRecording(ctx, rec); err != nil {
-				// TODO: handle
+			if err := s.processRecording(context.Background(), rec); err != nil {
+				s.log.Error("recording processing failed",
+					"call_id", rec.CallID,
+					"error", err,
+				)
 			}
 		}()
 	}
